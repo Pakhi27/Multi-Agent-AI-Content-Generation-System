@@ -623,12 +623,10 @@ if "last_out" not in st.session_state:
 if "draft_state" not in st.session_state:
     st.session_state["draft_state"] = None
 
-run_generate = bool(run_btn or st.session_state.pop("run_generate", False))
-
 # -----------------------------
 # Run — Phase 1: Plan (always runs router -> research -> orchestrator)
 # -----------------------------
-if run_generate:
+if run_btn:
     active_topic = (st.session_state.get("blog_topic") or topic or "").strip()
     if not active_topic:
         st.warning("Please enter a topic before generating.")
@@ -1058,20 +1056,6 @@ else:
             If it is collapsed, click the <strong style="color:#e8c97a;">arrow</strong> on the left edge of the page to reopen it.</p>
         </div>
         """, unsafe_allow_html=True)
-        st.markdown("#### Or generate here")
-        quick_topic = st.text_input(
-            "Topic",
-            placeholder="e.g. How RAG improves LLM accuracy in production…",
-            label_visibility="collapsed",
-            key="main_quick_topic",
-        )
-        if st.button("✦  Generate from main panel", use_container_width=True):
-            if quick_topic.strip():
-                st.session_state["blog_topic"] = quick_topic.strip()
-                st.session_state["run_generate"] = True
-                st.rerun()
-            else:
-                st.warning("Enter a topic first.")
 
 # -----------------------------
 # Memory tab — long-term memory store (always visible, independent of `out`)
