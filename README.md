@@ -2,6 +2,8 @@
 
 > An end-to-end AI pipeline that researches, plans, writes, and illustrates technical blog posts — fully automated using LangGraph, Groq, web search (Tavily or DuckDuckGo), open-source image APIs, and a Streamlit UI.
 
+**Live demo:** [https://multi-agent-ai-content-generation-system.onrender.com/](https://multi-agent-ai-content-generation-system.onrender.com/)
+
 ---
 
 ## Overview
@@ -40,6 +42,8 @@ The system is built on a **multi-agent LangGraph pipeline** where specialised ag
 ---
 
 ## Deploy on Render
+
+Public instance: [multi-agent-ai-content-generation-system.onrender.com](https://multi-agent-ai-content-generation-system.onrender.com/)
 
 1. Push this repo to GitHub and connect it in [Render](https://render.com).
 2. Use **Blueprint** (`render.yaml`) or create a **Web Service** manually:
