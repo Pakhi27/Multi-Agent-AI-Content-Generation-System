@@ -12,6 +12,35 @@ The system is built on a **multi-agent LangGraph pipeline** where specialised ag
 
 ---
 
+## Highlights (portfolio / resume)
+
+| What you can point to | Detail |
+|---|---|
+| **Multi-agent orchestration** | LangGraph `StateGraph` + `Send()` parallel section workers |
+| **Human-in-the-loop** | Plan approval gate in Streamlit before any writer runs |
+| **Quality loop** | Critic agent scores groundedness vs evidence; one automatic rewrite below threshold |
+| **Memory** | JSON long-term store recalls related past blogs when planning new topics |
+| **Full-stack delivery** | Streamlit UI, Markdown + ZIP export, optional cover images (Pollinations) |
+| **Testability** | `tests/test_offline_pipeline.py` mocks all external APIs — CI-friendly, zero cost |
+| **Deployment** | `render.yaml` + `.streamlit/config.toml` for Render / headless hosting |
+
+**Suggested one-liner for a resume:** *Built BlogForge AI — a LangGraph multi-agent pipeline (research → plan → parallel writers → critic self-correction → images) with HITL approval, groundedness scoring, and a Streamlit app deployed on Render.*
+
+---
+
+## Deploy on Render
+
+1. Push this repo to GitHub and connect it in [Render](https://render.com).
+2. Use **Blueprint** (`render.yaml`) or create a **Web Service** manually:
+   - **Build:** `pip install -r requirements.txt`
+   - **Start:** `streamlit run streamlit_app.py --server.port=$PORT --server.address=0.0.0.0 --server.headless=true`
+3. Set environment variables: **`GROQ_API_KEY`** (required), `TAVILY_API_KEY` (optional).
+4. Optional: `CRITIC_REVISION_THRESHOLD` (default `70`) to tune when the critic triggers a rewrite.
+
+The UI sidebar collapse bug on deploy is mitigated via minimal toolbar mode and CSS that keeps the sidebar expand control visible (see `.streamlit/config.toml` and `streamlit_app.py`).
+
+---
+
 ##  Architecture
 
 ```mermaid
@@ -51,7 +80,7 @@ flowchart TD
         end
     end
 
-    H --> I([📄 Final Markdown\n+ images/ folder])
+    H --> I([📄 generated_blogs/\n.md + images/])
     I --> J["🖥️ Streamlit UI\nBlogForge AI"]
 
     subgraph UI["🖥️ Streamlit Tabs"]
@@ -96,7 +125,7 @@ flowchart TD
 - **Graceful degradation** — Image, research, and critic-judge failures are caught and logged without blocking the pipeline
 - **Streamlit UI** — Dark editorial interface with live preview, plan editor, evidence viewer, evaluation scores, memory log, image gallery, and debug logs
 - **Download options** — Export as `.md` or a bundled `.zip` (Markdown + images folder)
-- **Offline test suite** — `test_pipeline_offline.py` exercises the full graph (routing, memory recall, planning, human-edit simulation, parallel fanout, self-correction, image placement, memory persistence) with every external LLM/search/image call mocked, so the pipeline logic can be verified with zero API cost or network access
+- **Offline test suite** — `tests/test_offline_pipeline.py` exercises the full graph (routing, memory recall, planning, human-edit simulation, parallel fanout, self-correction, image placement, memory persistence) with every external LLM/search/image call mocked, so the pipeline logic can be verified with zero API cost or network access
 
 ---
 
@@ -121,9 +150,9 @@ flowchart TD
 | Orchestration | [LangGraph](https://github.com/langchain-ai/langgraph) (StateGraph + subgraph + `Send()` fan-out) |
 | LLM | [Groq](https://groq.com/) — default `openai/gpt-oss-120b` / `openai/gpt-oss-20b` (override via `GROQ_STRONG_MODEL` / `GROQ_FAST_MODEL`) |
 | Web Search | [Tavily](https://tavily.com/) **or** DuckDuckGo (`ddgs`) free fallback |
-| Image Generation | [Pollinations.ai](https://pollinations.ai/) (Flux, free tier) |
+| Image Generation | Hugging Face FLUX.1-schnell / SDXL + Pollinations fallback (`blogforge/image_providers.py`) |
 | Image Processing | Pillow (editorial cover overlay) |
-| Memory | Local JSON long-term store (`memory_store.py`) |
+| Memory | Local JSON long-term store (`blogforge/memory.py`) |
 | Data Validation | Pydantic v2 |
 | UI | Streamlit |
 | Environment | python-dotenv |
@@ -134,14 +163,20 @@ flowchart TD
 
 ```
 Multi-Agent-AI-Content-Generation-System/
-├── bwa_research_image.py      # Core multi-agent pipeline (LangGraph)
-├── streamlit_blog.py          # Streamlit frontend UI (+ HITL plan approval)
-├── memory_store.py            # Lightweight long-term memory (JSON-based recall)
-├── test_pipeline_offline.py   # Offline end-to-end test (all external calls mocked)
+├── blogforge/                 # Core Python package
+│   ├── __init__.py            # Public API exports
+│   ├── pipeline.py            # LangGraph multi-agent pipeline (router → writers → critic)
+│   ├── image_providers.py     # Pollinations / OpenAI DALL·E image backends
+│   └── memory.py              # Long-term JSON memory / topic recall
+├── streamlit_app.py           # Streamlit UI (+ HITL plan approval)
+├── tests/
+│   └── test_offline_pipeline.py  # Offline E2E test (mocked LLM/search/image)
+├── generated_blogs/           # Saved posts + images/ (portfolio — commit to GitHub)
 ├── memory_store.json          # Generated at runtime — not committed
-├── images/                    # Generated images — not committed
 ├── .env                       # API keys — not committed
 ├── requirements.txt
+├── render.yaml                # Render Blueprint (Streamlit web service)
+├── .streamlit/config.toml     # Headless / minimal toolbar for cloud hosting
 └── README.md
 ```
 
@@ -178,17 +213,44 @@ TAVILY_API_KEY=          # optional — if empty, DuckDuckGo is used automatical
 |---|---|---|
 | `GROQ_API_KEY` | **Yes** | [console.groq.com](https://console.groq.com) |
 | `TAVILY_API_KEY` | No | [app.tavily.com](https://app.tavily.com) — leave empty to use free DuckDuckGo |
+| `CRITIC_REVISION_THRESHOLD` | No | Default `70` — groundedness score that triggers one critic rewrite |
+
+#### Image generation (free open-source models — recommended)
+
+Groq powers **text** only. Images use **open-source diffusion** via Hugging Face (free tier) or Pollinations (no key).
+
+| Variable | Required? | Purpose |
+|---|---|---|
+| `HF_TOKEN` | **Recommended** (free) | [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) — read token |
+| `IMAGE_PROVIDER` | No | `auto` (default): HF if `HF_TOKEN` set, else Pollinations |
+| `IMAGE_FALLBACK_PROVIDER` | No | Default with `auto`+HF: `pollinations` |
+| `HF_IMAGE_MODEL` | No | Default `black-forest-labs/FLUX.1-schnell` (open weights) |
+| `HF_IMAGE_FALLBACK_MODELS` | No | Default `stabilityai/stable-diffusion-xl-base-1.0` |
+| `HF_IMAGE_WIDTH` / `HF_IMAGE_HEIGHT` | No | Default `1280` × `720` hero |
+| `MIN_EMBED_IMAGE_BYTES` | No | Default `12000` — bad images are not embedded |
+
+Example `.env` (free, no paid image API):
+
+```env
+HF_TOKEN=hf_xxxxxxxx
+IMAGE_PROVIDER=auto
+IMAGE_FALLBACK_PROVIDER=pollinations
+```
+
+First HF request may wait ~10–20s while the model warms up (503 → retry).
+
+Paid optional: `IMAGE_PROVIDER=openai` + `OPENAI_API_KEY` + `pip install openai` (not required for the project).
 
 ### 4. Run the Streamlit app
 
 ```bash
-streamlit run streamlit_blog.py
+streamlit run streamlit_app.py
 ```
 
 ### 5. (Optional) Run the pipeline from the CLI
 
 ```bash
-python bwa_research_image.py
+python -m blogforge.pipeline
 ```
 
 This will generate a blog on `"Self Attention in Transformer Architecture"` by default and print the final Markdown to stdout.
@@ -215,7 +277,7 @@ This will generate a blog on `"Self Attention in Transformer Architecture"` by d
 Run the offline end-to-end test suite — it mocks every Groq/Tavily/image-API call so the full graph (routing, memory recall, planning, human-edit simulation, parallel fan-out, self-correction, image placement, memory persistence) can be verified with zero API cost and no network access:
 
 ```bash
-python test_pipeline_offline.py
+python tests/test_offline_pipeline.py
 ```
 
 ---
@@ -242,7 +304,7 @@ python-dotenv
 
 ##  Configuration & Customisation
 
-**Change the default topic** in `bwa_research_image.py`:
+**Change the default topic** in `blogforge/pipeline.py`:
 ```python
 if __name__ == "__main__":
     result = run("Your topic here")

@@ -1,3 +1,10 @@
+"""
+LangGraph multi-agent blog pipeline for BlogForge AI.
+
+Agents: router → research → orchestrator → parallel workers → critic → images.
+Exposes compiled graphs ``app``, ``plan_app``, and ``writing_app`` plus CLI helpers.
+"""
+
 from __future__ import annotations
 
 import operator
@@ -19,7 +26,9 @@ from langchain_groq import ChatGroq
 from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_community.tools.tavily_search import TavilySearchResults
 
-import memory_store
+from . import memory as memory_store
+from .markdown_math import normalize_math_delimiters
+from .paths import BLOG_OUTPUT_DIR, blog_images_dir, blog_markdown_path
 
 load_dotenv()  # Load environment variables from .env file
 
@@ -135,6 +144,12 @@ load_dotenv()
 GROQ_STRONG_MODEL = os.environ.get("GROQ_STRONG_MODEL", "openai/gpt-oss-120b")
 GROQ_FAST_MODEL = os.environ.get("GROQ_FAST_MODEL", "openai/gpt-oss-20b")
 
+# Critic: sections below this groundedness score get one bounded rewrite pass.
+CRITIC_REVISION_THRESHOLD = int(os.environ.get("CRITIC_REVISION_THRESHOLD", "70"))
+
+# Only embed images in Markdown when the remote API returns real artwork (not local fallbacks).
+MIN_EMBED_IMAGE_BYTES = int(os.environ.get("MIN_EMBED_IMAGE_BYTES", "12000"))
+
 llm_strong = ChatGroq(
     model=GROQ_STRONG_MODEL,
     temperature=0.2,
@@ -180,15 +195,62 @@ Never omit any key. Use JSON true/false (not strings).
 """
 
 
+def _strip_markdown_json_fences(raw_text: str) -> str:
+    raw_text = (raw_text or "").strip()
+    if raw_text.startswith("```"):
+        raw_text = re.sub(r"^```[a-z]*\n?", "", raw_text)
+        raw_text = re.sub(r"\n?```$", "", raw_text.strip())
+    return raw_text.strip()
+
+
+def _groq_json_text(llm: ChatGroq, messages: List, *, label: str) -> str:
+    """
+    Groq may return 400 json_validate_failed when LangChain uses strict JSON-schema
+    structured output. Prefer plain json_object, then retry without response_format.
+    """
+    try:
+        raw_response = llm.bind(response_format={"type": "json_object"}).invoke(messages)
+        return _strip_markdown_json_fences(str(getattr(raw_response, "content", raw_response)))
+    except Exception as e:
+        err = str(e).lower()
+        if "json_validate" not in err and "invalid_request_error" not in err and "400" not in err:
+            raise
+        print(f"{label}: json_object failed ({e}); retrying without response_format.")
+
+    extra = (
+        "\n\nYou MUST respond with a single valid JSON object only. "
+        "No markdown fences, no commentary."
+    )
+    msgs = list(messages)
+    if msgs and isinstance(msgs[0], SystemMessage):
+        msgs = [SystemMessage(content=msgs[0].content + extra)] + msgs[1:]
+    else:
+        msgs = [SystemMessage(content=extra)] + msgs
+    raw_response = llm.invoke(msgs)
+    return _strip_markdown_json_fences(str(getattr(raw_response, "content", raw_response)))
+
+
+def _parse_router_decision(raw_text: str) -> RouterDecision:
+    import json as _json
+
+    data = _json.loads(_strip_markdown_json_fences(raw_text))
+    if not isinstance(data, dict):
+        raise ValueError("Router response must be a JSON object")
+    return RouterDecision(**data)
+
+
 def router_node(state: State) -> dict:
     topic = state["topic"]
-    decider = llm_strong.with_structured_output(RouterDecision, method="json_mode")
-    decision = decider.invoke(
-        [
-            SystemMessage(content=ROUTER_SYSTEM),
-            HumanMessage(content=f"Topic: {topic}"),
-        ]
-    )
+    msgs = [
+        SystemMessage(content=ROUTER_SYSTEM),
+        HumanMessage(content=f"Topic: {topic}"),
+    ]
+    try:
+        raw_text = _groq_json_text(llm_strong, msgs, label="Router")
+        decision = _parse_router_decision(raw_text)
+    except Exception as e:
+        print(f"Router failed ({e}); defaulting to closed_book (no web research).")
+        decision = RouterDecision(needs_research=False, mode="closed_book", queries=[])
     return {
         "needs_research": decision.needs_research,
         "mode": decision.mode,
@@ -270,6 +332,8 @@ Rules:
 - Only include items with a non-empty url.
 - Strongly prefer official documentation, research papers, framework docs, and reputable engineering blogs.
 - Avoid low-authority recap sites unless nothing better exists.
+- Prefer primary sources (official docs, arXiv, standards bodies, vendor engineering blogs)
+  over Wikipedia or generic SEO articles when both appear in the raw results.
 - If a published date is explicitly present in the result payload, keep it as YYYY-MM-DD.
   If missing or unclear, set published_at=null. Do NOT guess.
 - Keep snippets short.
@@ -316,15 +380,14 @@ def research_node(state: State) -> dict:
         for r in raw_results
     ]
 )
-    raw_response = llm_fast.bind(response_format={"type": "json_object"}).invoke([
-        SystemMessage(content=RESEARCH_SYSTEM),
-        HumanMessage(content=f"Raw search results:\n\n{formatted_results}"),
-    ])
-
-    raw_text = raw_response.content.strip()
-    if raw_text.startswith("```"):
-        raw_text = re.sub(r"^```[a-z]*\n?", "", raw_text)
-        raw_text = re.sub(r"\n?```$", "", raw_text.strip())
+    raw_text = _groq_json_text(
+        llm_fast,
+        [
+            SystemMessage(content=RESEARCH_SYSTEM),
+            HumanMessage(content=f"Raw search results:\n\n{formatted_results}"),
+        ],
+        label="Research",
+    )
 
     try:
         pack = _coerce_evidence_pack(raw_text)
@@ -385,8 +448,37 @@ RULES:
   section structure as any of them — pick a distinct angle so the new post adds
   value instead of duplicating earlier content. Keep tone consistent with past
   posts only if it clearly fits this topic too.
+- If the topic mentions production, deployment, scale, or real-world systems:
+  include ONE middle section on operational reality (eval/monitoring, failure modes
+  when retrieval is wrong, latency/cost tradeoffs, or safe rollout). Set
+  requires_citations=true on any section that will cite benchmarks or papers.
+- Vary section titles — do not repeat the same H2 theme twice (e.g. one "intro",
+  one "architecture", one "why it matters", one "implementation", one "production
+  pitfalls", one conclusion).
 - Respond ONLY with the raw JSON object. No markdown fences, no preamble.
 """
+
+
+def _production_planning_hint(topic: str) -> str:
+    t = topic.lower()
+    if any(
+        phrase in t
+        for phrase in (
+            "production",
+            "in prod",
+            "deploy",
+            "deployment",
+            "at scale",
+            "real-world",
+            "real world",
+        )
+    ):
+        return (
+            "\n\nPlanner note: PRODUCTION-FOCUSED TOPIC — the outline must go beyond "
+            "definitions. Include eval/monitoring or failure modes, and mark citation-heavy "
+            "sections with requires_citations=true."
+        )
+    return ""
 
 
 def _ensure_conclusion_task(tasks: List[dict]) -> List[dict]:
@@ -487,25 +579,25 @@ def orchestrator_node(state: State) -> dict:
     else:
         memory_text = "(none found)"
 
-    raw_response = llm_strong.invoke([
+    orch_messages = [
         SystemMessage(content=ORCH_SYSTEM),
         HumanMessage(
             content=(
                 f"Topic: {topic}\n"
-                f"Mode: {mode}\n\n"
+                f"Mode: {mode}"
+                f"{_production_planning_hint(topic)}\n\n"
                 f"Previously generated blogs on related topics:\n{memory_text}\n\n"
                 f"Evidence (ONLY use for fresh claims; may be empty):\n"
                 f"{[e.model_dump() for e in evidence][:16]}"
             )
         ),
-    ])
-
-    raw_text = raw_response.content.strip()
-
-    # Strip markdown code fences if present
-    if raw_text.startswith("```"):
-        raw_text = re.sub(r"^```[a-z]*\n?", "", raw_text)
-        raw_text = re.sub(r"\n?```$", "", raw_text.strip())
+    ]
+    try:
+        raw_text = _groq_json_text(llm_strong, orch_messages, label="Orchestrator")
+    except Exception as e:
+        print(f"Orchestrator json_object failed ({e}); retrying plain invoke.")
+        raw_response = llm_strong.invoke(orch_messages)
+        raw_text = _strip_markdown_json_fences(str(getattr(raw_response, "content", raw_response)))
 
     try:
         raw_dict = _json.loads(raw_text)
@@ -568,6 +660,25 @@ Code:
   pattern (e.g. on a cache miss always fetch live data, then store it). Never
   invent inverted / placeholder-empty logic that a reader would be wrong to
   copy into production.
+- For production-oriented topics: use realistic structure (real embedder/LLM call
+  as clearly labeled stubs), handle empty retrieval (fall back or refuse), and
+  NEVER use random vectors or fake data without a loud comment that it is
+  demo-only.
+
+Mathematics (ML / attention / architecture posts):
+- Use GitHub/Streamlit-compatible delimiters only: `$...$` inline, `$$...$$` on its own lines for display math.
+- Do NOT use `\\[` `\\]` or `\\(` `\\)` — they will not render in the UI.
+- Write real LaTeX inside delimiters, e.g. `$\\text{Attention}(Q,K,V)=\\mathrm{softmax}\\!\\left(\\frac{QK^{\\top}}{\\sqrt{d_k}}\\right)V$`.
+- Do NOT fake formulas with Unicode only (e.g. `ℝ^{N×d}` as plain text); use `$\\mathbb{R}^{N \\times d_{\\text{model}}}$` instead.
+
+Facts and citations:
+- Do NOT invent statistics, paper arXiv IDs, version numbers, or benchmark scores.
+  Only cite URLs that appear in the Evidence list, and only attribute claims that
+  those snippets support.
+- Do not paste the same external link in multiple sections unless the section
+  goal requires it.
+- Do not re-introduce the whole topic from scratch if this section builds on
+  earlier ones — add new detail only.
 
 Style:
 - Short paragraphs, bullets where helpful, code fences for code.
@@ -633,11 +744,14 @@ def worker_node(state: WorkerState) -> dict:
 # 8) Reducer
 # -----------------------------
 class ImageSpec(BaseModel):
-    filename: str = Field(..., description="Save under images/, e.g. qkv_flow.png")
-    alt: str
-    caption: str
+    filename: str = Field(default="hero_cover.png", description="Save under images/, e.g. qkv_flow.png")
+    alt: str = Field(default="")
+    caption: str = Field(default="")
     prompt: str = Field(..., description="Prompt to send to the image model.")
-    target_heading: str = Field(..., description="The EXACT heading text (without the ##) under which to place the image.")
+    target_heading: str = Field(
+        default="",
+        description="The EXACT heading text (without the ##) under which to place the image.",
+    )
     size: Literal["1024x1024", "1024x1536", "1536x1024"] = "1024x1024"
     quality: Literal["low", "medium", "high"] = "medium"
 
@@ -691,7 +805,7 @@ class ClaimCheck(BaseModel):
     needs_revision: bool
 
 
-CRITIC_SYSTEM = """You are a meticulous technical fact-checking editor.
+CRITIC_SYSTEM = f"""You are a meticulous technical fact-checking editor.
 
 Given ONE blog section and the pool of Evidence URLs available to the writer,
 score how well-grounded the section's outside-world / factual claims are.
@@ -700,13 +814,14 @@ Scoring:
 - 100 = every outside-world claim is either absent, purely conceptual/evergreen,
   or clearly backed by one of the Evidence URLs.
 - Lower scores = specific outside-world claims (events, companies, versions,
-  pricing, rankings, dates) that are NOT backed by any Evidence URL, or missing
-  citations where the section clearly requires them.
+  pricing, rankings, dates, paper IDs, percentage improvements) that are NOT
+  backed by any Evidence URL/snippet, or missing citations where required.
+- Flag invented or mismatched arXiv links and unsourced benchmark numbers harshly.
 - List up to 3 concrete unsupported claims verbatim (short phrases) if any.
-- needs_revision = true only if groundedness_score < 70.
+- needs_revision = true only if groundedness_score < {CRITIC_REVISION_THRESHOLD}.
 
 Respond strictly as JSON matching this schema:
-{"groundedness_score": <0-100 int>, "unsupported_claims": [<string>, ...], "needs_revision": <bool>}
+{{"groundedness_score": <0-100 int>, "unsupported_claims": [<string>, ...], "needs_revision": <bool>}}
 """
 
 MAX_REVISION_PASSES = 1
@@ -729,7 +844,13 @@ def critic_node(state: State) -> dict:
 
     for task_id, section_md in sorted(sections_by_id.items()):
         task = tasks_by_id.get(task_id)
-        needs_check = bool(task) and (task.requires_citations or mode == "open_book")
+        title_l = (task.title or "").lower() if task else ""
+        is_conclusion = any(k in title_l for k in ("conclusion", "takeaway", "summary", "wrap"))
+        needs_check = bool(task) and not is_conclusion and (
+            task.requires_citations
+            or mode == "open_book"
+            or (mode == "hybrid" and task.requires_research)
+        )
 
         if not needs_check:
             checks.append({
@@ -758,7 +879,11 @@ def critic_node(state: State) -> dict:
         was_revised = False
         final_md = section_md
 
-        if check.needs_revision and revision_count < MAX_REVISION_PASSES:
+        needs_rev = (
+            check.needs_revision
+            or check.groundedness_score < CRITIC_REVISION_THRESHOLD
+        )
+        if needs_rev and revision_count < MAX_REVISION_PASSES:
             feedback = (
                 f"Your previous draft scored {check.groundedness_score}/100 on groundedness. "
                 f"Unsupported claims flagged by the editor: {check.unsupported_claims}. "
@@ -805,85 +930,521 @@ def critic_node(state: State) -> dict:
 # 2. Decide Images (LIMITED TO 2)
 # -------------------------------
 
-DECIDE_IMAGES_SYSTEM = """You are an art director for a premium technical blog (think Stripe / Linear / Anthropic editorial covers).
+DECIDE_IMAGES_SYSTEM = """You are an art director for a premium technical blog.
 
-Create at most 2 image specs. The FIRST image is the hero / cover for the blog.
-The SECOND (optional) is a mid-article conceptual illustration.
+You will receive: blog TOPIC, TITLE, section OUTLINE, KEY TERMS, DRAFT EXCERPT, and VISUAL_MODE.
 
-HARD RULES for every prompt:
-- NO text, letters, numbers, logos, watermarks, UI chrome, arrows, boxes, or flowcharts.
-- NO diagrams that try to "explain" the system — image models ruin those.
-- YES: cinematic, atmospheric, conceptual metaphors for the technical idea.
-- Style keywords to INCLUDE in every prompt:
-  "editorial tech photography aesthetic, soft volumetric lighting, shallow depth of field,
-   muted teal and warm amber accents on deep charcoal background, clean composition,
-   high detail, 8k, award-winning digital art, no text, no watermark"
-- Prefer metaphors: glowing neural lattices, floating translucent glass panels,
-  constellation-like data nodes, light beams through fog, origami paper layers as
-  "memory", interlocking metallic rings as "agents", etc.
-- Keep prompts 1–3 sentences, concrete, and specific to THIS blog's topic — not generic "AI brain".
+Create at most 2 image specs:
+1) HERO — system-level view (thesis + first sections).
+2) INLINE (strongly recommended when VISUAL_MODE=architecture) — zooms into the MID-SECTION named in the user message.
 
-Return strictly GlobalImagePlan.
+WHEN VISUAL_MODE=architecture (most ML / systems explainers):
+- Depict ABSTRACT SYSTEM ARCHITECTURE, not fantasy scenes or human characters.
+- Use isometric or 3D cutaway: stacked glass modules, glowing blocks, luminous pipes/cables between stages.
+- Show spatial layout of components (retriever → index → generator; encoder layers; attention matrix lattice).
+- Unlabeled schematic look: NO readable text, digits, axis labels, UI screenshots, or brand logos.
+- Directional light along implied data flow is OK; avoid cartoon arrows with words on them.
+- Include at least TWO KEY TERMS or section concepts in each prompt (e.g. "vector index", "multi-head", "FFN block").
+
+WHEN VISUAL_MODE=editorial (news roundups / non-technical):
+- Cinematic editorial metaphor is fine; still no readable text or logos.
+
+PROMPT RULES (each prompt field):
+- 2–3 sentences: objects, materials, layout, lighting only.
+- NO human faces, hooded figures, caves, robots, cars, or stock "AI brain" clichés unless the article is about them.
+
+Captions (caption field): plain-English name of the architecture or mechanism (e.g. "RAG pipeline: retrieve then generate").
+
+Return strictly GlobalImagePlan (max 2 images).
 """
 
-# Appended to every image prompt so even a weak LLM plan still looks editorial.
+# Appended when architecture visuals are appropriate.
+IMAGE_ARCHITECTURE_SUFFIX = (
+    ", isometric 3D system architecture illustration, modular glowing blocks and glass layers, "
+    "luminous data pipes between stages, cutaway depth, dark charcoal background, teal and amber accents, "
+    "abstract unlabeled technical schematic, highly detailed, no text, no letters, no labels, no logos, no watermark"
+)
+
+# Fallback for non-architecture posts.
 IMAGE_STYLE_SUFFIX = (
     ", editorial tech cover art, cinematic lighting, soft volumetric fog, "
     "muted teal and amber accents on deep charcoal, clean negative space in the lower third, "
     "high detail, photorealistic digital art, no text, no letters, no logos, no watermark, no UI"
 )
 
+_ARCH_SIGNALS = (
+    "architecture",
+    "transformer",
+    "encoder",
+    "decoder",
+    "attention",
+    "multi-head",
+    "multi head",
+    "qkv",
+    "rag",
+    "retrieval",
+    "vector",
+    "embedding",
+    "pipeline",
+    "component",
+    "stack",
+    "layer",
+    "mechanism",
+    "bert",
+    "roberta",
+    "gpt",
+    "llm",
+    "langchain",
+    "faiss",
+    "index",
+    "orchestrat",
+    "agent",
+    "deploy",
+    "production",
+    "system design",
+    "how it works",
+    "explainer",
+)
 
-def _enrich_image_prompt(prompt: str) -> str:
-    cleaned = (prompt or "").strip().rstrip(".")
-    # Strip common LLM diagram requests that make Pollinations look bad.
-    banned = ("flowchart", "diagram with", "arrows", "labeled", "boxes and", "uml", "wireframe")
-    lower = cleaned.lower()
-    if any(b in lower for b in banned) or len(cleaned) < 20:
-        cleaned = (
-            "Abstract cinematic metaphor for modern AI systems: translucent glass panels "
-            "and soft glowing data nodes floating in a dark studio"
+_FANTASY_VISUAL_BAN = (
+    "hooded",
+    "wizard",
+    "cave",
+    "medieval",
+    "fantasy",
+    "character standing",
+    "lone figure",
+    "lantern",
+    "warrior",
+    "castle",
+)
+
+
+def _blog_wants_architecture_visual(plan: Plan, topic: str, excerpt: str = "") -> bool:
+    if plan.blog_kind == "news_roundup":
+        return False
+    blob = f"{topic} {plan.blog_title} {excerpt}".lower()
+    if plan.blog_kind in ("explainer", "tutorial", "system_design", "comparison"):
+        if any(s in blob for s in _ARCH_SIGNALS):
+            return True
+        return plan.blog_kind in ("tutorial", "system_design")
+    return any(s in blob for s in _ARCH_SIGNALS)
+
+
+def _draft_excerpt_for_images(md: str, max_chars: int = 3200) -> str:
+    text = re.sub(r"```[\s\S]*?```", "", md or "")
+    text = re.sub(r"<[^>]+>", "", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return text[:max_chars]
+
+
+def _plan_outline(plan: Plan) -> str:
+    lines = []
+    for task in plan.tasks:
+        lines.append(f"- [{task.id}] {task.title}: {task.goal}")
+    return "\n".join(lines)
+
+
+def _content_keywords(plan: Plan, topic: str, excerpt: str) -> List[str]:
+    """Terms to force into image prompts so art matches the article."""
+    terms: List[str] = []
+    blob = f"{topic} {plan.blog_title} {excerpt}"
+    for task in plan.tasks:
+        for part in re.split(r"[^\w\-]+", task.title):
+            if len(part) > 3 and part.lower() not in ("and", "the", "with", "for", "from"):
+                terms.append(part)
+    # H2 headings from draft
+    for h in re.findall(r"^##\s+(.+)$", excerpt, re.MULTILINE):
+        for w in re.split(r"[^\w\-]+", h):
+            if len(w) > 4:
+                terms.append(w)
+    # Technical tokens: camelCase, acronyms, hyphenated
+    for m in re.findall(r"\b[A-Z]{2,}(?:-[A-Z]+)*\b|\b[a-z]+(?:-[a-z]+)+\b", blob):
+        if m not in terms:
+            terms.append(m)
+    # Dedupe preserve order
+    seen = set()
+    unique: List[str] = []
+    for t in terms:
+        key = t.lower()
+        if key not in seen and len(unique) < 14:
+            seen.add(key)
+            unique.append(t)
+    return unique
+
+
+def _mid_section_task(plan: Plan):
+    tasks = list(plan.tasks or [])
+    if not tasks:
+        return None
+    # Prefer a non-conclusion middle section
+    mid_idx = max(0, len(tasks) // 2)
+    for i in range(mid_idx, len(tasks)):
+        title_l = (tasks[i].title or "").lower()
+        if not any(k in title_l for k in ("conclusion", "takeaway", "summary", "wrap")):
+            return tasks[i]
+    return tasks[mid_idx]
+
+
+def _ground_prompt_in_content(prompt: str, keywords: List[str], *, architecture_mode: bool) -> str:
+    if not prompt or not keywords:
+        return prompt
+    lower = prompt.lower()
+    hits = sum(1 for k in keywords[:10] if k.lower() in lower)
+    if hits >= 2:
+        return prompt
+    anchor = ", ".join(keywords[:4])
+    if architecture_mode:
+        return f"Isometric architecture diagram for {anchor}: {prompt}"
+    return f"Editorial metaphor for {anchor}: {prompt}"
+
+
+def _architecture_prompt_for_role(
+    role: str,
+    *,
+    plan: Plan,
+    topic: str,
+    keywords: List[str],
+    section_title: str = "",
+    section_goal: str = "",
+) -> str:
+    anchor = _topic_image_anchor(plan.blog_title, topic)
+    kw = ", ".join(keywords[:6]) if keywords else topic
+    base = (
+        "Isometric 3D cutaway system architecture, modular glass blocks and glowing layers "
+        "linked by luminous pipes, dark charcoal studio, teal and amber light, unlabeled schematic"
+    )
+    if role == "hero":
+        thesis = plan.tasks[0].title if plan.tasks else plan.blog_title
+        specific = anchor or f"modules representing {kw}"
+        return (
+            f"{base}. High-level hero overview for '{plan.blog_title}': {specific}. "
+            f"Emphasize '{thesis}' as the central stacked structure with depth recession."
         )
+    section = section_title or (plan.tasks[len(plan.tasks) // 2].title if plan.tasks else "core mechanism")
+    specific = anchor or kw
+    goal_bit = f" Focus: {section_goal}." if section_goal else ""
+    return (
+        f"{base}. Inline zoom for section '{section}': {specific}.{goal_bit} "
+        "Show internal submodules and directional glow along the data path."
+    )
+
+
+def _default_hero_from_content(
+    plan: Plan,
+    topic: str,
+    keywords: List[str],
+    *,
+    excerpt: str = "",
+) -> ImageSpec:
+    first = plan.tasks[0].title if plan.tasks else plan.blog_title
+    if _blog_wants_architecture_visual(plan, topic, excerpt):
+        visual = _architecture_prompt_for_role(
+            "hero", plan=plan, topic=topic, keywords=keywords
+        )
+        caption = f"Architecture overview: {first}"
+    else:
+        kw = ", ".join(keywords[:5]) if keywords else topic
+        visual = (
+            f"Cinematic cover art illustrating '{first}' — visual elements suggesting {kw}, "
+            "abstract glowing nodes and depth, dark charcoal, teal and amber light, no text"
+        )
+        caption = f"Visual metaphor: {first}"
+    return ImageSpec(
+        filename="hero_cover.png",
+        alt=plan.blog_title,
+        caption=caption,
+        prompt=visual,
+        target_heading="",
+    )
+
+
+def _default_inline_architecture_spec(
+    plan: Plan,
+    topic: str,
+    keywords: List[str],
+    *,
+    section_title: str,
+    section_goal: str,
+) -> ImageSpec:
+    slug = re.sub(r"[^\w]+", "_", section_title.lower()).strip("_")[:32] or "inline"
+    return ImageSpec(
+        filename=f"arch_{slug}.png",
+        alt=section_title,
+        caption=f"Architecture: {section_title}",
+        prompt=_architecture_prompt_for_role(
+            "inline",
+            plan=plan,
+            topic=topic,
+            keywords=keywords,
+            section_title=section_title,
+            section_goal=section_goal,
+        ),
+        target_heading=section_title,
+    )
+
+
+def _topic_blob(blog_title: str, topic: str) -> str:
+    blob = f"{blog_title} {topic}"
+    for ch in ("\u2011", "\u2010", "\u2013", "\u2014"):
+        blob = blob.replace(ch, "-")
+    return blob.lower()
+
+
+def _topic_image_anchor(blog_title: str, topic: str) -> str:
+    blob = _topic_blob(blog_title, topic)
+    if any(k in blob for k in ("encoder-only", "encoder only", "encoder stack")) or (
+        "encoder" in blob and "only" in blob
+    ):
+        return (
+            "tall vertical stack of identical encoder blocks with bidirectional attention glow "
+            "across a token row, pooling head on top, no decoder tower, no human figures"
+        )
+    if any(k in blob for k in ("decoder-only", "decoder only", "autoregressive", "gpt-style")):
+        return (
+            "single causal decoder tower with masked self-attention, left-to-right luminous trail, "
+            "no encoder column"
+        )
+    if any(k in blob for k in ("encoder-decoder", "encoder decoder", "seq2seq", "t5", "translation")):
+        return (
+            "two glass towers encoder and decoder joined by cross-attention bridge, "
+            "context flowing through the bridge"
+        )
+    if any(k in blob for k in ("multi-head", "multi head", "multihead")):
+        return (
+            "parallel attention head columns merging into one output block, "
+            "each head a distinct colored glow, QKV split visualized as three inlet pipes"
+        )
+    if any(
+        k in blob
+        for k in (
+            "self-attention",
+            "self attention",
+            "attention mechanism",
+            "qkv",
+        )
+    ):
+        return (
+            "square attention lattice connecting token nodes, glowing query-key-value streams, "
+            "softmax glow as a heat layer, no robots or faces"
+        )
+    if any(k in blob for k in ("transformer", "bert", "roberta")):
+        return (
+            "repeating transformer layer slabs with self-attention sheet and FFN block, "
+            "residual skip glow between layers"
+        )
+    if any(k in blob for k in ("rag", "retrieval-augmented", "retrieval augmented")):
+        return (
+            "left cluster of document shards feeding an embedding/index vault, vector search beam "
+            "into a central LLM generator core on the right, three-stage pipeline layout"
+        )
+    if any(k in blob for k in ("retrieval", "vector", "embedding", "faiss", "ann index")):
+        return (
+            "vector index lattice with nearest-neighbor beams pulling chunks toward a query node, "
+            "embedding space as a glowing grid"
+        )
+    if any(k in blob for k in ("agent", "agentic", "multi-agent", "langgraph")):
+        return (
+            "orchestrator hub with parallel worker nodes, routing edges, critic loop feedback pipe, "
+            "no humanoid robots"
+        )
+    if any(k in blob for k in ("production", "deploy", "monitoring", "observability", "sla")):
+        return (
+            "production pipeline stages: ingest, retrieve, generate, eval metrics dashboards as "
+            "abstract gauge panels without readable numbers"
+        )
+    return ""
+
+
+def _enrich_image_prompt(
+    prompt: str,
+    blog_title: str = "",
+    topic: str = "",
+    keywords: List[str] | None = None,
+    *,
+    architecture_mode: bool = False,
+    image_role: str = "hero",
+    plan: Plan | None = None,
+    section_title: str = "",
+    section_goal: str = "",
+) -> str:
+    cleaned = (prompt or "").strip().rstrip(".")
+    keywords = keywords or []
+    architecture_mode = architecture_mode or (
+        _blog_wants_architecture_visual(plan, topic) if plan else False
+    )
+    cleaned = _ground_prompt_in_content(cleaned, keywords, architecture_mode=architecture_mode)
+    lower = cleaned.lower()
+
+    # Readable labels / UI break diffusion; architecture *layout* is encouraged.
+    label_ban = ("labeled diagram", "with labels", "text saying", "watermark", "screenshot", "ui mockup")
+    if any(b in lower for b in label_ban):
+        for b in label_ban:
+            cleaned = re.sub(re.escape(b), "", cleaned, flags=re.IGNORECASE).strip()
+
+    anchor = _topic_image_anchor(blog_title, topic)
+    if architecture_mode and any(f in lower for f in _FANTASY_VISUAL_BAN):
+        cleaned = ""
+
+    if architecture_mode and (len(cleaned) < 24 or not any(
+        k in lower for k in ("isometric", "architecture", "stack", "module", "layer", "pipeline", "block", "schematic")
+    )):
+        if plan:
+            cleaned = _architecture_prompt_for_role(
+                image_role,
+                plan=plan,
+                topic=topic,
+                keywords=keywords,
+                section_title=section_title,
+                section_goal=section_goal,
+            )
+        elif anchor:
+            cleaned = f"Isometric architecture view: {anchor}, emphasizing {', '.join(keywords[:4])}"
+        else:
+            cleaned = (
+                "Isometric 3D modular system architecture with glowing stages and data pipes, "
+                f"representing {', '.join(keywords[:4]) or topic}"
+            )
+
+    lower = cleaned.lower()
+    if len(cleaned) < 20:
+        if keywords:
+            anchor = f"{anchor} emphasizing {', '.join(keywords[:4])}" if anchor else (
+                f"modules for {', '.join(keywords[:4])}"
+            )
+        cleaned = anchor or cleaned
+
+    if anchor and anchor.lower()[:36] not in lower:
+        cleaned = f"{cleaned}. {anchor}"
+
+    suffix = IMAGE_ARCHITECTURE_SUFFIX if architecture_mode else IMAGE_STYLE_SUFFIX
     if "no text" not in lower:
-        cleaned = cleaned + IMAGE_STYLE_SUFFIX
+        cleaned = cleaned + suffix
     return cleaned
+
+
+def _parse_global_image_plan(raw_text: str) -> GlobalImagePlan:
+    """Parse LLM JSON into GlobalImagePlan (tolerates bare arrays / minor schema drift)."""
+    import json as _json
+
+    text = (raw_text or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-z]*\n?", "", text)
+        text = re.sub(r"\n?```$", "", text.strip())
+    data = _json.loads(text)
+    if isinstance(data, list):
+        data = {"images": data}
+    items = data.get("images", []) if isinstance(data, dict) else []
+    specs: List[ImageSpec] = []
+    for item in items[:2]:
+        if not isinstance(item, dict):
+            continue
+        item = {**item}
+        item.setdefault("filename", "hero_cover.png")
+        item.setdefault("alt", "")
+        item.setdefault("caption", "")
+        item.setdefault("target_heading", "")
+        item.setdefault("size", "1024x1024")
+        item.setdefault("quality", "medium")
+        if not item.get("prompt"):
+            continue
+        specs.append(ImageSpec(**item))
+    return GlobalImagePlan(images=specs)
+
+
+def _invoke_global_image_plan(messages: List) -> GlobalImagePlan:
+    """
+    Groq + LangChain may fail on default function-calling for GlobalImagePlan
+    (functions.GlobalImagePlan vs GlobalImagePlan). Prefer json_mode + manual parse.
+    """
+    json_hint = (
+        "\n\nRespond with a single JSON object ONLY, shape:\n"
+        '{"images": [{"filename": "hero_cover.png", "alt": "...", "caption": "...", '
+        '"prompt": "...", "target_heading": "", "size": "1024x1024", "quality": "medium"}]}\n'
+        "Use at most 2 items in images."
+    )
+    msgs = list(messages)
+    if msgs and isinstance(msgs[0], SystemMessage):
+        msgs = [SystemMessage(content=msgs[0].content + json_hint)] + msgs[1:]
+    else:
+        msgs = [SystemMessage(content=DECIDE_IMAGES_SYSTEM + json_hint)] + msgs
+
+    try:
+        raw_text = _groq_json_text(llm_fast, msgs, label="GlobalImagePlan")
+        return _parse_global_image_plan(raw_text)
+    except Exception as e:
+        print(f"GlobalImagePlan JSON failed ({e}); using deterministic hero fallback.")
+        return GlobalImagePlan(images=[])
 
 
 def decide_images(state: State) -> dict:
     plan = state["plan"]
-    planner = llm_fast.with_structured_output(GlobalImagePlan)
+    topic = state.get("topic") or ""
+    merged = state.get("merged_md") or ""
+    excerpt = _draft_excerpt_for_images(merged)
+    keywords = _content_keywords(plan, topic, excerpt)
+    mid_task = _mid_section_task(plan)
+    mid_heading = mid_task.title if mid_task else ""
+    mid_goal = mid_task.goal if mid_task else ""
+    architecture_mode = _blog_wants_architecture_visual(plan, topic, excerpt)
+    visual_mode = "architecture" if architecture_mode else "editorial"
 
-    image_plan = planner.invoke([
+    image_plan = _invoke_global_image_plan([
         SystemMessage(content=DECIDE_IMAGES_SYSTEM),
         HumanMessage(content=(
-            f"Blog title: {plan.blog_title}\n"
-            f"Audience: {plan.audience}\n"
-            f"Tone: {plan.tone}\n\n"
-            f"Blog draft (for thematic inspiration only):\n{state['merged_md'][:3500]}"
+            f"TOPIC: {topic}\n"
+            f"TITLE: {plan.blog_title}\n"
+            f"AUDIENCE: {plan.audience}\n"
+            f"TONE: {plan.tone}\n"
+            f"VISUAL_MODE: {visual_mode}\n"
+            f"BLOG_KIND: {plan.blog_kind}\n\n"
+            f"SECTION OUTLINE:\n{_plan_outline(plan)}\n\n"
+            f"KEY TERMS (use at least two per image prompt): {', '.join(keywords) or topic}\n\n"
+            f"MID-SECTION for image #2: \"{mid_heading}\" — {mid_goal}\n"
+            f"Set image #2 target_heading exactly to: {mid_heading!r}\n"
+            + (
+                "Image #2 MUST be an isometric architecture zoom for that mid-section.\n\n"
+                if architecture_mode
+                else "\n"
+            )
+            + f"DRAFT EXCERPT — derive visuals from THIS text:\n{excerpt}"
         )),
     ])
 
-    images = image_plan.images
+    images = list(image_plan.images or [])
 
-    # Force at least 1 strong hero image if the planner returned nothing.
     if not images:
-        images = [ImageSpec(
-            filename="hero_cover.png",
-            alt=plan.blog_title,
-            caption=plan.blog_title,
-            prompt=(
-                f"Cinematic editorial cover metaphor for '{plan.blog_title}': "
-                "translucent glass planes and soft teal light filaments over a charcoal void"
-            ),
-            target_heading="",
-        )]
+        images = [_default_hero_from_content(plan, topic, keywords, excerpt=excerpt)]
+    elif architecture_mode and len(images) == 1 and mid_heading:
+        images.append(
+            _default_inline_architecture_spec(
+                plan, topic, keywords, section_title=mid_heading, section_goal=mid_goal
+            )
+        )
 
     enriched: List[ImageSpec] = []
     for i, img in enumerate(images[:2]):
         data = img.model_dump() if hasattr(img, "model_dump") else dict(img)
-        data["prompt"] = _enrich_image_prompt(data.get("prompt", ""))
+        role = "hero" if i == 0 else "inline"
+        data["prompt"] = _enrich_image_prompt(
+            data.get("prompt", ""),
+            plan.blog_title,
+            topic,
+            keywords=keywords,
+            architecture_mode=architecture_mode,
+            image_role=role,
+            plan=plan,
+            section_title=mid_heading if i == 1 else "",
+            section_goal=mid_goal if i == 1 else "",
+        )
         if i == 0 and not data.get("filename"):
             data["filename"] = "hero_cover.png"
+        if i == 1:
+            if mid_heading:
+                data["target_heading"] = mid_heading
+            if not (data.get("caption") or "").strip() and mid_heading:
+                prefix = "Architecture" if architecture_mode else "Visual metaphor"
+                data["caption"] = f"{prefix}: {mid_heading}"
         enriched.append(ImageSpec(**data))
 
     return {
@@ -901,24 +1462,69 @@ from io import BytesIO
 import textwrap
 
 
-def generate_flux_image(prompt: str):
-    encoded_prompt = urllib.parse.quote(prompt)
-    # Prefer higher-res widescreen covers. Skip enhance=true (often 402 on free tier).
-    candidates = [
-        f"https://image.pollinations.ai/prompt/{encoded_prompt}?width=1536&height=864&model=flux&nologo=true&safe=true",
-        f"https://image.pollinations.ai/prompt/{encoded_prompt}?width=1280&height=720&model=flux&nologo=true",
-        f"https://image.pollinations.ai/prompt/{encoded_prompt}?width=1280&height=720&nologo=true",
-    ]
-    last_err: Exception | None = None
-    for url in candidates:
-        try:
-            response = requests.get(url, timeout=90)
-            response.raise_for_status()
-            return Image.open(BytesIO(response.content)).convert("RGBA")
-        except Exception as e:
-            last_err = e
-            continue
-    raise last_err or RuntimeError("Image generation failed for all Pollinations URL variants")
+from blogforge.image_providers import generate_image as _fetch_blog_image
+
+
+def _editorial_placeholder_cover(
+    seed_text: str,
+    title: str = "",
+    *,
+    include_title: bool = True,
+) -> Image.Image:
+    """Polished local cover when Pollinations is down — not a raw color oval."""
+    w, h = 1280, 720
+    hval = sum(ord(c) for c in (seed_text or title)) % 360
+    base = Image.new("RGBA", (w, h), (13, 15, 18, 255))
+    draw = ImageDraw.Draw(base)
+    # Teal–charcoal vertical gradient
+    for y in range(h):
+        t = y / h
+        r = int(12 + 18 * t)
+        g = int(22 + 45 * t + (hval % 20))
+        b = int(32 + 55 * t)
+        draw.line([(0, y), (w, y)], fill=(r, g, b, 255))
+    # Soft “glass panel” accents
+    for i, alpha in enumerate((42, 28, 18)):
+        ox = int(w * (0.15 + 0.12 * i))
+        oy = int(h * (0.18 + 0.08 * i))
+        draw.rounded_rectangle(
+            (ox, oy, ox + w // 3, oy + h // 2),
+            radius=28,
+            fill=(120, 180, 200, alpha),
+        )
+    draw.ellipse((w // 3, h // 5, 2 * w // 3, 4 * h // 5), fill=(232, 201, 122, 22))
+    # Amber accent line
+    draw.line([(int(w * 0.08), h - 120), (int(w * 0.35), h - 120)], fill=(232, 201, 122, 200), width=3)
+
+    if include_title and title:
+        font_title = _load_font(max(32, w // 26))
+        margin = int(w * 0.08)
+        max_text_width = w - 2 * margin
+        display = " ".join(title.split()[:12])
+        lines = _wrap_text(display, font_title, draw, max_text_width)[:3]
+        y = h - margin - len(lines) * 44
+        for line in lines:
+            draw.text((margin + 2, y + 2), line, font=font_title, fill=(0, 0, 0, 160))
+            draw.text((margin, y), line, font=font_title, fill=(245, 247, 250, 255))
+            y += 44
+    return base
+
+
+def generate_flux_image(
+    prompt: str,
+    *,
+    allow_placeholder: bool = False,
+) -> tuple[Image.Image, bool]:
+    """Backward-compatible wrapper around :func:`blogforge.image_providers.generate_image`."""
+    try:
+        return _fetch_blog_image(prompt), False
+    except Exception:
+        if allow_placeholder:
+            from blogforge.image_providers import shorten_prompt_for_pollinations
+
+            slug = shorten_prompt_for_pollinations(prompt)
+            return _editorial_placeholder_cover(slug, include_title=False), True
+        raise
 
 
 def _load_font(size: int) -> ImageFont.ImageFont:
@@ -1032,22 +1638,36 @@ def _sd_generate_image(
     subtitle: str = "",
     with_overlay: bool = True,
 ) -> bool:
-    """Generate and save an image. Returns True only if the file was written successfully."""
+    """Return True only when a real remote image was saved and is large enough to embed."""
     try:
-        img = generate_flux_image(_enrich_image_prompt(prompt))
+        img, is_placeholder = generate_flux_image(prompt, allow_placeholder=False)
+    except Exception as e:
+        print(f"Image generation failed for {output_path.name}: {e}")
+        return False
+
+    if is_placeholder:
+        print(f"Skipping {output_path.name}: no usable image from API.")
+        return False
+
+    try:
         if with_overlay and title:
-            img = add_cover_overlay(img, title, subtitle)
+            img = add_cover_overlay(img, title, subtitle="")
         else:
             img = ImageEnhance.Contrast(img.convert("RGB")).enhance(1.05)
-        img.save(output_path, quality=95)
-        return output_path.exists() and output_path.stat().st_size > 0
+        if img.mode == "RGBA":
+            img = img.convert("RGB")
+        img.save(output_path, quality=92, format="PNG")
+        size = output_path.stat().st_size if output_path.exists() else 0
+        if size < MIN_EMBED_IMAGE_BYTES:
+            print(
+                f"Skipping {output_path.name}: file too small ({size} bytes) — likely not real artwork."
+            )
+            output_path.unlink(missing_ok=True)
+            return False
+        return True
     except Exception as e:
-        print(f"Image generation failed: {e}")
-        try:
-            if output_path.exists():
-                output_path.unlink()
-        except OSError:
-            pass
+        print(f"Image save failed for {output_path.name}: {e}")
+        output_path.unlink(missing_ok=True)
         return False
 
 
@@ -1074,8 +1694,10 @@ def generate_and_place_images(state: State) -> dict:
         # filenames. Writing them raw doesn't raise an error on Windows/NTFS —
         # it silently truncates at the illegal character and creates a
         # different, empty file, silently losing the blog content on disk.
-        filename = f"{sanitize_filename(plan.blog_title)}.md"
-        Path(filename).write_text(md, encoding="utf-8")
+        md = normalize_math_delimiters(md)
+        BLOG_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        out_path = blog_markdown_path(sanitize_filename(plan.blog_title))
+        out_path.write_text(md, encoding="utf-8")
         try:
             memory_store.save_memory({
                 "topic": state.get("topic", plan.blog_title),
@@ -1090,8 +1712,9 @@ def generate_and_place_images(state: State) -> dict:
             print(f"Memory write failed (non-blocking): {e}")
         return {"final": md}
 
-    images_dir = Path("images")
-    images_dir.mkdir(exist_ok=True)
+    BLOG_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    images_dir = blog_images_dir()
+    images_dir.mkdir(parents=True, exist_ok=True)
 
     surviving_specs: List[dict] = []
     for i, spec in enumerate(image_specs):
@@ -1141,8 +1764,8 @@ def generate_and_place_images(state: State) -> dict:
     # tab doesn't show phantom entries for failed generations.
     image_specs = surviving_specs
 
-    filename = f"{sanitize_filename(plan.blog_title)}.md"
-    Path(filename).write_text(md, encoding="utf-8")
+    md = normalize_math_delimiters(md)
+    blog_markdown_path(sanitize_filename(plan.blog_title)).write_text(md, encoding="utf-8")
 
     # --- Long-term memory: remember this run for future topically-related runs ---
     try:

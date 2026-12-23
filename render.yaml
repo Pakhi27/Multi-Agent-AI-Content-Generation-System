@@ -1,0 +1,17 @@
+# Render Blueprint — Streamlit web service (set GROQ_API_KEY in the dashboard).
+services:
+  - type: web
+    name: blogforge-ai
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: >-
+      streamlit run streamlit_app.py
+      --server.port=$PORT
+      --server.address=0.0.0.0
+      --server.headless=true
+    envVars:
+      - key: GROQ_API_KEY
+        sync: false
+      - key: TAVILY_API_KEY
+        sync: false

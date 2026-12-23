@@ -10,11 +10,15 @@ __pycache__/
 venv/
 env/
 
-# Generated runtime output
-images/
-*.md
-!README.md
+# Runtime memory (per-machine)
 memory_store.json
+
+# Legacy output locations (pre-generated_blogs/)
+/images/
+
+# Offline test artifacts
+generated_blogs.test/
+memory_store.test.json
 
 # IDE
 .vscode/

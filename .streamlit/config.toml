@@ -1,0 +1,9 @@
+# Keep toolbar minimal without removing sidebar toggle controls (see streamlit_app.py CSS).
+[client]
+toolbarMode = "minimal"
+
+[browser]
+gatherUsageStats = false
+
+[server]
+headless = true

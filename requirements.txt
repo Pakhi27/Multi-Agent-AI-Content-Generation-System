@@ -11,3 +11,4 @@ python-dotenv
 requests
 pillow
 pandas
+# Optional paid images only: pip install openai

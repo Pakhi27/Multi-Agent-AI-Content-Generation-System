@@ -8,7 +8,7 @@ loop plan/writing split -> parallel worker fanout -> critic/self-correction
 loop -> image placement -> memory persistence — can be exercised without any
 real API keys, network access, or cost.
 
-Run with:  .venv\\Scripts\\python.exe test_pipeline_offline.py
+Run from repo root:  python tests/test_offline_pipeline.py
 """
 
 from __future__ import annotations
@@ -19,19 +19,26 @@ import sys
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
 # Dummy keys so module-level ChatGroq(...) construction doesn't fail on import.
 os.environ.setdefault("GROQ_API_KEY", "test-key-not-real")
 os.environ.setdefault("TAVILY_API_KEY", "test-key-not-real")
 
 # Use an isolated memory file for this test run so it doesn't pollute real history.
-TEST_MEMORY_FILE = Path("memory_store.test.json")
+TEST_MEMORY_FILE = _ROOT / "memory_store.test.json"
 if TEST_MEMORY_FILE.exists():
     TEST_MEMORY_FILE.unlink()
 
-import memory_store  # noqa: E402
+TEST_BLOG_DIR = _ROOT / "generated_blogs.test"
+os.environ["BLOG_OUTPUT_DIR"] = str(TEST_BLOG_DIR)
+
+from blogforge import memory as memory_store  # noqa: E402
 memory_store.MEMORY_FILE = TEST_MEMORY_FILE
 
-import bwa_research_image as bwa  # noqa: E402
+from blogforge import pipeline as bwa  # noqa: E402
 
 
 PASS = []
@@ -144,11 +151,36 @@ class FakeLLM:
         self.kind = kind  # "strong" | "fast_router" | "fast_evidence" | "fast_critic" | "fast_imageplan" | "worker"
 
     def bind(self, **kwargs):
-        """research_node calls llm_fast.bind(response_format=...).invoke(...) and
-        parses the raw JSON text itself. Return a proxy whose invoke() returns
-        a fake evidence-pack JSON response regardless of bind kwargs."""
+        """Router, research, orchestrator, and image plan use llm_*.bind(...).invoke(...)."""
         proxy = MagicMock()
-        proxy.invoke.side_effect = fake_evidence_pack_json
+
+        def _invoke(messages, *a, **kw):
+            system = (messages[0].content if messages else "") or ""
+            if "routing module" in system.lower():
+                msg = MagicMock()
+                msg.content = json.dumps({
+                    "needs_research": True,
+                    "mode": "hybrid",
+                    "queries": ["self attention transformers", "attention mechanism explained"],
+                })
+                return msg
+            if "technical blog planner" in system.lower():
+                return fake_plan_response()
+            if "art director" in system.lower() or '"images"' in system:
+                msg = MagicMock()
+                msg.content = json.dumps({
+                    "images": [{
+                        "filename": "qkv_flow.png",
+                        "alt": "qkv diagram",
+                        "caption": "QKV attention flow",
+                        "prompt": "minimalist isometric vector art of attention flow",
+                        "target_heading": "The QKV Mechanism",
+                    }],
+                })
+                return msg
+            return fake_evidence_pack_json(messages, *a, **kw)
+
+        proxy.invoke.side_effect = _invoke
         return proxy
 
     def with_structured_output(self, schema, method=None):
@@ -179,14 +211,17 @@ class FakeLLM:
         raise AssertionError(f"Unexpected system prompt routed to FakeLLM.invoke: {system[:80]}")
 
 
-def fake_image_get(url, timeout=60):
-    """Stand in for requests.get() used by generate_flux_image — returns a tiny valid PNG."""
+def fake_image_get(url, timeout=60, headers=None):
+    """Stand in for requests.get() used by generate_flux_image — returns a valid JPEG."""
     from PIL import Image
     from io import BytesIO
     buf = BytesIO()
-    Image.new("RGB", (64, 64), color=(10, 10, 10)).save(buf, format="PNG")
+    # Must exceed MIN_EMBED_IMAGE_BYTES in pipeline (default 12_000).
+    Image.new("RGB", (1280, 720), color=(24, 32, 48)).save(buf, format="JPEG", quality=92)
     resp = MagicMock()
     resp.content = buf.getvalue()
+    resp.status_code = 200
+    resp.headers = {"content-type": "image/jpeg"}
     resp.raise_for_status = lambda: None
     return resp
 
@@ -265,7 +300,7 @@ def main():
         print("\n[5] Checking image generation + placement...")
         image_specs = final_state.get("image_specs", [])
         check("exactly 1 image planned", len(image_specs) == 1)
-        img_path = Path("images") / image_specs[0]["filename"]
+        img_path = bwa.blog_images_dir() / image_specs[0]["filename"]
         check("image file was written to disk", img_path.exists())
         check("image embedded into final markdown", "qkv_flow.png" in final_state["final"])
 
